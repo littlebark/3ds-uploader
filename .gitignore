@@ -1,0 +1,18 @@
+# build output
+/build/
+*.o
+*.d
+*.elf
+*.map
+/3ds-uploader.3dsx
+/3ds-uploader.smdh
+
+# reference receiver
+/tools/received/
+__pycache__/
+*.pyc
+
+# editor / OS
+.vscode/
+.idea/
+Thumbs.db
