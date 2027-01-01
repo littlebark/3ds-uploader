@@ -453,6 +453,8 @@ static void edit_url(void)
 /* Drawing                                                             */
 /* ------------------------------------------------------------------ */
 
+static float g_text_z = 0.5f;
+
 static void draw_text(float x, float y, float scale, u32 color, u32 flags, float maxw, const char *fmt, ...)
 {
     char tmp[320];
@@ -473,7 +475,7 @@ static void draw_text(float x, float y, float scale, u32 color, u32 flags, float
             scale *= maxw / w;
     }
 
-    C2D_DrawText(&t, flags | C2D_WithColor, x, y, 0.5f, scale, scale, color);
+    C2D_DrawText(&t, flags | C2D_WithColor, x, y, g_text_z, scale, scale, color);
 }
 
 static void draw_top(void)
@@ -583,13 +585,17 @@ static void draw_bottom(void)
 
     if (g_confirm_delete)
     {
-        C2D_DrawRectSolid(0, 0, 0.1f, 320, 240, C2D_Color32(0x00, 0x00, 0x00, 0xa8));
-        C2D_DrawRectSolid(20, 68, 0.2f, 280, 108, C_PANEL);
-        C2D_DrawRectSolid(20, 68, 0.3f, 280, 3, C_RED);
+        /* The list is drawn at z=0 and text at z=0.5, so the modal must sit
+           above those in depth to actually cover them. */
+        C2D_DrawRectSolid(0, 0, 0.8f, 320, 240, C2D_Color32(0x00, 0x00, 0x00, 0xc0));
+        C2D_DrawRectSolid(20, 68, 0.9f, 280, 108, C_PANEL);
+        C2D_DrawRectSolid(20, 68, 0.95f, 280, 3, C_RED);
+        g_text_z = 1.0f;
         draw_text(160, 80, 0.55f, C_TEXT, C2D_AlignCenter, 260, "Delete images?");
         draw_text(160, 104, 0.45f, C_TEXT, C2D_AlignCenter, 260, "%d BMP file(s) in this folder", g_confirm_count);
         draw_text(160, 124, 0.4f, C_DIM, C2D_AlignCenter, 260, "%s", g_dir);
         draw_text(160, 148, 0.45f, C_TEXT, C2D_AlignCenter, 260, "[A] Delete   [B] Cancel");
+        g_text_z = 0.5f;
     }
 }
 
