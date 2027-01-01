@@ -16,3 +16,10 @@ void config_load_url(char *out, size_t outsz);
 
 /* Persists the URL to APP_CONFIG_PATH (creates the directory if needed). */
 void config_save_url(const char *url);
+
+/*
+ * Derives the picture endpoint from the upload endpoint so that changing the
+ * upload URL with X also moves pictures:  .../upload -> .../uploadPic
+ * Falls back to replacing the last path segment with "uploadPic".
+ */
+void config_pic_url(const char *upload_url, char *out, size_t outsz);

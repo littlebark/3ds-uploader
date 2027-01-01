@@ -19,7 +19,7 @@ static const char *base_name(const char *p)
     return s ? s + 1 : p;
 }
 
-Result upload_exec(const char *path, const char *url, u32 *out_status, char *msg, size_t msgsz)
+Result upload_exec(const char *path, const char *url, UploadKind kind, u32 *out_status, char *msg, size_t msgsz)
 {
     if (out_status)
         *out_status = 0;
@@ -96,8 +96,10 @@ Result upload_exec(const char *path, const char *url, u32 *out_status, char *msg
     }
 
     const char *fname = base_name(path);
-    httpcAddRequestHeaderField(&ctx, "Content-Type", "text/plain; charset=utf-8");
-    httpcAddRequestHeaderField(&ctx, "User-Agent", "3ds-uploader/1.0");
+    const char *ctype = (kind == UPLOAD_BMP) ? "image/bmp" : "text/plain; charset=utf-8";
+    const char *uagent = (kind == UPLOAD_BMP) ? "3ds-uploader/1.1" : "3ds-uploader/1.0";
+    httpcAddRequestHeaderField(&ctx, "Content-Type", ctype);
+    httpcAddRequestHeaderField(&ctx, "User-Agent", uagent);
     httpcAddRequestHeaderField(&ctx, "X-File-Name", fname);
     /* Keep the connection simple: one request, server may close it. */
     httpcSetKeepAlive(&ctx, HTTPC_KEEPALIVE_DISABLED);

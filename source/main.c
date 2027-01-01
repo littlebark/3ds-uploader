@@ -44,6 +44,7 @@ static int g_scroll = 0;
 
 static char g_dir[512] = "sdmc:/";
 static char g_url[256] = "";
+static char g_pic_url[256] = "";   /* derived from g_url: .../upload -> .../uploadPic */
 static char g_status[192] = "Select a file and press A to upload.";
 static u32 g_status_color = 0;
 static u32 g_frames = 0;
@@ -59,11 +60,24 @@ static C3D_RenderTarget *g_bot;
 enum { UP_IDLE = 0, UP_RUNNING, UP_OK, UP_FAIL };
 
 static volatile int g_up_state = UP_IDLE;
-static char g_up_path[1024];
+static volatile int g_up_cur = 0;      /* 1-based index of the file being sent */
+static volatile int g_up_total = 0;    /* number of files in this batch */
 static char g_up_name[256];
 static volatile u32 g_up_http = 0;
-static char g_up_msg[160];
+static char g_up_msg[192];
 static u64 g_up_size = 0;
+
+/* Batch job, filled by the main thread before upload_worker starts. */
+#define MAX_BATCH MAX_ENTRIES
+static int g_batch_idx[MAX_BATCH];
+static int g_batch_count = 0;
+static char g_batch_dir[512];
+static char g_batch_url[256];
+static UploadKind g_batch_kind = UPLOAD_TEXT;
+
+/* Delete confirmation modal (bottom screen). */
+static bool g_confirm_delete = false;
+static int g_confirm_count = 0;
 
 /* ------------------------------------------------------------------ */
 /* Helpers                                                             */
@@ -84,6 +98,21 @@ static void fmt_size(u64 size, char *out, size_t n)
         snprintf(out, n, "%u.%u KB", sz / 1024u, (sz % 1024u) * 10u / 1024u);
     else
         snprintf(out, n, "%u B", sz);
+}
+
+static bool is_bmp_name(const char *n)
+{
+    size_t l = strlen(n);
+    return l > 4 && strcasecmp(n + l - 4, ".bmp") == 0;
+}
+
+static int count_images(void)
+{
+    int n = 0;
+    for (int i = 0; i < g_count; i++)
+        if (!g_entries[i].isDir && is_bmp_name(g_entries[i].name))
+            n++;
+    return n;
 }
 
 static void ensure_visible(void)
@@ -178,36 +207,174 @@ static void go_up(void)
 static void upload_worker(void *arg)
 {
     (void)arg;
-    u32 http = 0;
-    char msg[160];
-    Result rc = upload_exec(g_up_path, g_url, &http, msg, sizeof msg);
-    g_up_http = http;
-    snprintf(g_up_msg, sizeof g_up_msg, "%s", msg);
-    g_up_state = (rc == 0 && http >= 200 && http < 300) ? UP_OK : UP_FAIL;
-}
+    int total = g_batch_count;
+    int ok = 0, fail = 0;
+    u32 last_http = 0;
+    char last_msg[160] = "";
+    char first_err[192] = "";
 
-static void start_upload(const Entry *e)
-{
-    if (g_up_state == UP_RUNNING)
-        return;
-    if (g_url[0] == '\0')
+    for (int i = 0; i < total; i++)
     {
-        set_status("Endpoint URL is empty. Press X to set it.", C_RED);
-        return;
+        char path[1024];
+        char msg[160];
+        u32 http = 0;
+
+        int idx = g_batch_idx[i];
+        if (idx < 0 || idx >= g_count)
+        {
+            fail++;
+            continue;
+        }
+
+        g_up_cur = i + 1;
+        snprintf(g_up_name, sizeof g_up_name, "%s", g_entries[idx].name);
+        snprintf(path, sizeof path, "%s%s", g_batch_dir, g_up_name);
+
+        Result rc = upload_exec(path, g_batch_url, g_batch_kind, &http, msg, sizeof msg);
+        last_http = http;
+
+        if (rc == 0 && http >= 200 && http < 300)
+        {
+            ok++;
+        }
+        else
+        {
+            fail++;
+            if (first_err[0] == '\0')
+            {
+                if (http != 0)
+                    snprintf(first_err, sizeof first_err, "%.64s: %.96s (HTTP %u)", g_up_name, msg, (unsigned)http);
+                else
+                    snprintf(first_err, sizeof first_err, "%.64s: %.110s", g_up_name, msg);
+            }
+        }
+        snprintf(last_msg, sizeof last_msg, "%s", msg);
     }
 
-    snprintf(g_up_path, sizeof g_up_path, "%s%s", g_dir, e->name);
-    snprintf(g_up_name, sizeof g_up_name, "%s", e->name);
-    g_up_size = e->size;
+    g_up_http = last_http;
+    if (total == 1)
+    {
+        snprintf(g_up_msg, sizeof g_up_msg, "%s", last_msg);
+        g_up_state = (fail == 0) ? UP_OK : UP_FAIL;
+    }
+    else if (fail == 0)
+    {
+        snprintf(g_up_msg, sizeof g_up_msg, "Uploaded %d/%d images", ok, total);
+        g_up_state = UP_OK;
+    }
+    else
+    {
+        snprintf(g_up_msg, sizeof g_up_msg, "%d of %d failed - %.140s", fail, total, first_err);
+        g_up_state = UP_FAIL;
+    }
+}
+
+/*
+ * Starts the worker for a list of entries (indices into g_entries).
+ * Single-file upload is simply a batch of one.
+ */
+static bool start_batch(UploadKind kind, const char *url, const int *idxs, int n)
+{
+    if (g_up_state == UP_RUNNING || n <= 0)
+        return false;
+    if (!url || url[0] == '\0')
+    {
+        set_status("Endpoint URL is empty. Press X to set it.", C_RED);
+        return false;
+    }
+
+    g_batch_count = n;
+    for (int i = 0; i < n; i++)
+        g_batch_idx[i] = idxs[i];
+    snprintf(g_batch_dir, sizeof g_batch_dir, "%s", g_dir);
+    snprintf(g_batch_url, sizeof g_batch_url, "%s", url);
+    g_batch_kind = kind;
+
+    g_up_cur = 1;
+    g_up_total = n;
     g_up_http = 0;
     g_up_msg[0] = '\0';
+    g_up_size = (idxs[0] >= 0 && idxs[0] < g_count) ? g_entries[idxs[0]].size : 0;
+    snprintf(g_up_name, sizeof g_up_name, "%s",
+             (idxs[0] >= 0 && idxs[0] < g_count) ? g_entries[idxs[0]].name : "");
 
     g_up_state = UP_RUNNING;
     if (threadCreate(upload_worker, NULL, 0x8000, 0x35, 0, true) == NULL)
     {
         g_up_state = UP_IDLE;
         set_status("Could not start upload thread.", C_RED);
+        return false;
     }
+    return true;
+}
+
+static void start_upload(const Entry *e)
+{
+    int idx = (int)(e - g_entries);
+    start_batch(UPLOAD_TEXT, g_url, &idx, 1);
+}
+
+/* R: upload every BMP in the current folder to the uploadPic endpoint. */
+static void upload_images(void)
+{
+    if (g_up_state == UP_RUNNING)
+        return;
+
+    int idxs[MAX_BATCH];
+    int n = 0;
+    for (int i = 0; i < g_count && n < MAX_BATCH; i++)
+    {
+        if (g_entries[i].isDir || !is_bmp_name(g_entries[i].name))
+            continue;
+        idxs[n++] = i;
+    }
+
+    if (n == 0)
+    {
+        set_status("No BMP images in this folder.", C_DIM);
+        return;
+    }
+    start_batch(UPLOAD_BMP, g_pic_url, idxs, n);
+}
+
+/* L: ask before deleting every BMP in the current folder. */
+static void ask_delete_images(void)
+{
+    int n = count_images();
+    if (n == 0)
+    {
+        set_status("No BMP images in this folder.", C_DIM);
+        return;
+    }
+    g_confirm_count = n;
+    g_confirm_delete = true;
+}
+
+static void do_delete_images(void)
+{
+    int ok = 0, fail = 0;
+    char path[1024];
+
+    for (int i = 0; i < g_count; i++)
+    {
+        if (g_entries[i].isDir || !is_bmp_name(g_entries[i].name))
+            continue;
+        snprintf(path, sizeof path, "%.500s%.200s", g_dir, g_entries[i].name);
+        if (remove(path) == 0)
+            ok++;
+        else
+            fail++;
+    }
+
+    g_confirm_delete = false;
+    load_dir(g_dir);
+
+    char b[192];
+    if (fail == 0)
+        snprintf(b, sizeof b, "Deleted %d image(s).", ok);
+    else
+        snprintf(b, sizeof b, "Deleted %d, failed %d.", ok, fail);
+    set_status(b, fail == 0 ? C_GREEN : C_RED);
 }
 
 static void poll_upload(void)
@@ -216,17 +383,20 @@ static void poll_upload(void)
     if (st == UP_OK)
     {
         char b[192];
-        snprintf(b, sizeof b, "OK: %s - HTTP %u", g_up_msg, (unsigned)g_up_http);
+        if (g_up_total <= 1)
+            snprintf(b, sizeof b, "OK: %.150s - HTTP %u", g_up_msg, (unsigned)g_up_http);
+        else
+            snprintf(b, sizeof b, "%.160s", g_up_msg);
         set_status(b, C_GREEN);
         g_up_state = UP_IDLE;
     }
     else if (st == UP_FAIL)
     {
         char b[192];
-        if (g_up_http != 0)
-            snprintf(b, sizeof b, "%s - HTTP %u", g_up_msg, (unsigned)g_up_http);
+        if (g_up_total <= 1 && g_up_http != 0)
+            snprintf(b, sizeof b, "%.150s - HTTP %u", g_up_msg, (unsigned)g_up_http);
         else
-            snprintf(b, sizeof b, "%s", g_up_msg);
+            snprintf(b, sizeof b, "%.160s", g_up_msg);
         set_status(b, C_RED);
         g_up_state = UP_IDLE;
     }
@@ -274,6 +444,7 @@ static void edit_url(void)
     }
 
     snprintf(g_url, sizeof g_url, "%s", clean);
+    config_pic_url(g_url, g_pic_url, sizeof g_pic_url);
     config_save_url(g_url);
     set_status("Endpoint saved to SD card.", C_GREEN);
 }
@@ -347,8 +518,12 @@ static void draw_top(void)
         static const char spin[4] = { '|', '/', '-', '\\' };
         char szbuf[32];
         fmt_size(g_up_size, szbuf, sizeof szbuf);
-        draw_text(10, 168, 0.5f, C_ACCENT, C2D_AlignLeft, 380, "Uploading %s (%s) ... %c",
-                  g_up_name, szbuf, spin[(g_frames / 6) & 3]);
+        if (g_up_total > 1)
+            draw_text(10, 168, 0.5f, C_ACCENT, C2D_AlignLeft, 380, "%d/%d %s ... %c",
+                      (int)g_up_cur, (int)g_up_total, g_up_name, spin[(g_frames / 6) & 3]);
+        else
+            draw_text(10, 168, 0.5f, C_ACCENT, C2D_AlignLeft, 380, "Uploading %s (%s) ... %c",
+                      g_up_name, szbuf, spin[(g_frames / 6) & 3]);
         /* indeterminate progress bar */
         C2D_DrawRectSolid(10, 190, 0, 380, 12, C_PANEL);
         float bx = (float)((g_frames * 6) % 380);
@@ -363,7 +538,7 @@ static void draw_top(void)
     }
 
     draw_text(10, 220, 0.42f, C_DIM, C2D_AlignLeft, 380,
-              "A upload/enter  B up  X url  Y reload  START exit");
+              "A upload  B up  X url  Y reload  R imgs  L del  START exit");
 }
 
 static void draw_bottom(void)
@@ -405,6 +580,17 @@ static void draw_bottom(void)
     draw_text(80, BAR_Y + 8, 0.45f, C_TEXT, C2D_AlignCenter, 150, "Set URL (X)");
     draw_text(240, BAR_Y + 8, 0.45f, C_TEXT, C2D_AlignCenter, 150,
               g_up_state == UP_RUNNING ? "Uploading..." : "Upload (A)");
+
+    if (g_confirm_delete)
+    {
+        C2D_DrawRectSolid(0, 0, 0.1f, 320, 240, C2D_Color32(0x00, 0x00, 0x00, 0xa8));
+        C2D_DrawRectSolid(20, 68, 0.2f, 280, 108, C_PANEL);
+        C2D_DrawRectSolid(20, 68, 0.3f, 280, 3, C_RED);
+        draw_text(160, 80, 0.55f, C_TEXT, C2D_AlignCenter, 260, "Delete images?");
+        draw_text(160, 104, 0.45f, C_TEXT, C2D_AlignCenter, 260, "%d BMP file(s) in this folder", g_confirm_count);
+        draw_text(160, 124, 0.4f, C_DIM, C2D_AlignCenter, 260, "%s", g_dir);
+        draw_text(160, 148, 0.45f, C_TEXT, C2D_AlignCenter, 260, "[A] Delete   [B] Cancel");
+    }
 }
 
 static void draw_ui(void)
@@ -432,6 +618,7 @@ int main(void)
 
     g_status_color = C_DIM;
     config_load_url(g_url, sizeof g_url);
+    config_pic_url(g_url, g_pic_url, sizeof g_pic_url);
     load_dir("sdmc:/");
 
     while (aptMainLoop())
@@ -447,7 +634,17 @@ int main(void)
         if (kDown & KEY_START)
             break;
 
-        if (g_up_state != UP_RUNNING)
+        if (g_confirm_delete)
+        {
+            if (kDown & KEY_A)
+                do_delete_images();
+            else if (kDown & KEY_B)
+            {
+                g_confirm_delete = false;
+                set_status("Delete cancelled.", C_DIM);
+            }
+        }
+        else if (g_up_state != UP_RUNNING)
         {
             if (kDown & KEY_X)
                 edit_url();
@@ -457,6 +654,12 @@ int main(void)
 
             if (kDown & KEY_Y)
                 load_dir(g_dir);
+
+            if (kDown & KEY_R)
+                upload_images();
+
+            if (kDown & KEY_L)
+                ask_delete_images();
 
             if (g_count > 0)
             {
