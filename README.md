@@ -47,6 +47,7 @@ Connection: close
 - 请求体就是文件本身；`X-File-Name` 只带文件名（不带路径），服务端可用来命名保存
 - 任意 `2xx` 视为成功，非 `2xx` 会在 3DS 上显示状态码
 - `docs/pc-api.md` 是给 PC 端开发者的完整接口约定（含 curl 自测示例）
+- `docs/pic-api.md` 是 Luma 截图（BMP）上传的接口约定（`POST /api/nintendo/3ds/uploadPic`，逐张发、按文件名配对）
 - `tools/receiver.py` 是参考接收端：同时兼容原始体和 `multipart/form-data` 的 `file` 字段（方便 `curl -F` / 浏览器调试）
 
 ## 构建
